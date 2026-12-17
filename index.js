@@ -1,10 +1,33 @@
 import 'dotenv/config';
+import { createRequire } from 'module';
 import express from 'express';
 import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { useMongoDBAuthState } from './mongoAuth.js';
 import { MongoClient } from 'mongodb';
 import cron from 'node-cron';
 import qrcode from 'qrcode-terminal';
+
+const require = createRequire(import.meta.url);
+const QRCode = require('qrcode-terminal/vendor/QRCode');
+const QRErrorCorrectLevel = require('qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel');
+
+function qrToSvg(text) {
+    const qr = new QRCode(-1, QRErrorCorrectLevel.L);
+    qr.addData(text);
+    qr.make();
+    const count = qr.getModuleCount();
+    const margin = 4;
+    const size = count + margin * 2;
+    let rects = '';
+    for (let r = 0; r < count; r++) {
+        for (let c = 0; c < count; c++) {
+            if (qr.isDark(r, c)) {
+                rects += `<rect x="${c + margin}" y="${r + margin}" width="1" height="1"/>`;
+            }
+        }
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="320" height="320" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><g fill="#000000">${rects}</g></svg>`;
+}
 
 const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI;
@@ -26,11 +49,23 @@ process.on('unhandledRejection', (reason, promise) => {
 
 let waStatus = 'connecting';
 let currentSock = null;
+let latestQr = null;
 
 // Initialize Express server
 const app = express();
 app.get('/ping', (req, res) => {
     res.status(200).send(`Bot is awake! WhatsApp: ${waStatus}`);
+});
+app.get('/qr', (req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (waStatus === 'connected') {
+        return res.status(200).send('<!doctype html><html><body style="font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0"><h2>✅ Connected to WhatsApp!</h2></body></html>');
+    }
+    if (!latestQr) {
+        return res.status(200).send(`<!doctype html><html><head><meta http-equiv="refresh" content="3"></head><body style="font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0"><h2>⏳ Waiting for QR code... (${waStatus})</h2></body></html>`);
+    }
+    const svg = qrToSvg(latestQr);
+    return res.status(200).send(`<!doctype html><html><head><meta http-equiv="refresh" content="10"></head><body style="font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;background:#f5f5f5"><h2>Scan with WhatsApp</h2><p>Linked Devices &rarr; Link a Device</p><div style="padding:16px;background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,0.1)">${svg}</div></body></html>`);
 });
 app.listen(PORT, () => {
     console.log(`Keep-alive server listening on port ${PORT}`);
@@ -81,12 +116,14 @@ async function startBot() {
 
             if (qr) {
                 waStatus = 'awaiting_qr';
+                latestQr = qr;
                 qrcode.generate(qr, { small: true });
-                console.log("Scan the QR code above to authenticate.");
+                console.log("Scan the QR code above or open /qr in your browser to authenticate.");
             }
 
             if (connection === 'close') {
                 currentSock = null;
+                latestQr = null;
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
@@ -112,6 +149,7 @@ async function startBot() {
                 }
             } else if (connection === 'open') {
                 waStatus = 'connected';
+                latestQr = null;
                 currentSock = sock;
                 console.log('Connected to WhatsApp');
             }
