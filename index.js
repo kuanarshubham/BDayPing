@@ -1,11 +1,10 @@
 import 'dotenv/config';
 import express from 'express';
-import { makeWASocket, DisconnectReason } from '@whiskeysockets/baileys';
+import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { useMongoDBAuthState } from './mongoAuth.js';
 import { MongoClient } from 'mongodb';
 import cron from 'node-cron';
 import qrcode from 'qrcode-terminal';
-import 'dotenv/config'
 
 const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI;
@@ -25,10 +24,13 @@ process.on('unhandledRejection', (reason, promise) => {
     console.error('Unhandled Rejection at:', promise, 'reason:', reason);
 });
 
+let waStatus = 'connecting';
+let currentSock = null;
+
 // Initialize Express server
 const app = express();
 app.get('/ping', (req, res) => {
-    res.status(200).send("Bot is awake!");
+    res.status(200).send(`Bot is awake! WhatsApp: ${waStatus}`);
 });
 app.listen(PORT, () => {
     console.log(`Keep-alive server listening on port ${PORT}`);
@@ -47,40 +49,80 @@ async function startBot() {
     // Create an index on the 'date' field to make searches O(log N) instead of O(N)
     await birthdaysCollection.createIndex({ date: 1 });
 
-    const { state, saveCreds } = await useMongoDBAuthState(authCollection);
+    let reconnectTimer = null;
+
+    function scheduleReconnect(delayMs) {
+        if (reconnectTimer) return;
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connectToWhatsApp().catch(err => {
+                console.error('Reconnect attempt failed:', err);
+                scheduleReconnect(5000);
+            });
+        }, delayMs);
+    }
 
     async function connectToWhatsApp() {
+        waStatus = 'connecting';
+        const { state, saveCreds } = await useMongoDBAuthState(authCollection);
+        const { version, isLatest } = await fetchLatestBaileysVersion();
+        console.log(`Using WhatsApp Web v${version.join('.')} (isLatest: ${isLatest})`);
+
         const sock = makeWASocket({
+            version,
             auth: state,
             printQRInTerminal: false
         });
 
         sock.ev.on('creds.update', saveCreds);
 
-        sock.ev.on('connection.update', (update) => {
+        sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
-            
+
             if (qr) {
+                waStatus = 'awaiting_qr';
                 qrcode.generate(qr, { small: true });
                 console.log("Scan the QR code above to authenticate.");
             }
 
             if (connection === 'close') {
-                const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-                console.log('Connection closed due to', lastDisconnect?.error, 'reconnecting:', shouldReconnect);
-                if (shouldReconnect) {
-                    connectToWhatsApp();
+                currentSock = null;
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+                const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+
+                console.log('Connection closed due to', lastDisconnect?.error, 'statusCode:', statusCode);
+
+                if (isLoggedOut) {
+                    waStatus = 'logged_out';
+                    console.log('WhatsApp session logged out (401). Clearing saved auth state and requesting a new QR code...');
+                    try {
+                        await authCollection.deleteMany({});
+                    } catch (err) {
+                        console.error('Failed to clear auth collection:', err);
+                    }
+                    scheduleReconnect(3000);
+                } else if (statusCode === DisconnectReason.connectionReplaced) {
+                    waStatus = 'disconnected';
+                    console.warn('Connection replaced (440) - another instance may be using this session. Retrying in 15s...');
+                    scheduleReconnect(15000);
+                } else {
+                    waStatus = 'disconnected';
+                    console.log('Reconnecting to WhatsApp in 3s...');
+                    scheduleReconnect(3000);
                 }
             } else if (connection === 'open') {
+                waStatus = 'connected';
+                currentSock = sock;
                 console.log('Connected to WhatsApp');
             }
         });
 
         sock.ev.on('messages.upsert', async (m) => {
+            if (m.type !== 'notify') return;
             const msg = m.messages[0];
-            
-            // Only process messages from the owner to themselves
-            if (!msg.key.fromMe || !msg.message) return;
+
+            // Only process messages from the owner
+            if (!msg || !msg.key.fromMe || !msg.message) return;
 
             const text = msg.message.conversation || msg.message.extendedTextMessage?.text;
             if (!text) return;
@@ -112,7 +154,7 @@ async function startBot() {
                 if (parts.length >= 3) {
                     const date = parts.pop();
                     const name = parts.slice(1).join(' '); // Re-join just in case
-                    
+
                     // Basic date validation DD-MM
                     const dateRegex = /^(0[1-9]|[12][0-9]|3[01])-(0[1-9]|1[0-2])$/;
                     if (dateRegex.test(date)) {
@@ -140,38 +182,47 @@ async function startBot() {
                 }
             }
         });
+    }
 
-        // Cron Job - 10:00 PM Daily
-        cron.schedule('0 22 * * *', async () => {
+    // Cron Job - 10:00 PM Daily (registered once outside connectToWhatsApp)
+    cron.schedule('0 22 * * *', async () => {
+        try {
             console.log("Running cron job for tomorrow's birthdays...");
-            
+
+            if (!currentSock || waStatus !== 'connected') {
+                console.warn(`Skipping birthday reminder: WhatsApp is not connected (status: ${waStatus}).`);
+                return;
+            }
+
             // Calculate tomorrow's date based on cron timezone
             const tomorrow = new Date(new Date().toLocaleString("en-US", { timeZone: TZ }));
             tomorrow.setDate(tomorrow.getDate() + 1);
-            
+
             const dd = String(tomorrow.getDate()).padStart(2, '0');
             const mm = String(tomorrow.getMonth() + 1).padStart(2, '0');
             const tomorrowStr = `${dd}-${mm}`;
 
             const matches = await birthdaysCollection.find({ date: tomorrowStr }).toArray();
-            
+
             if (matches.length > 0) {
                 const names = matches.map(m => m.name);
                 const namesStr = names.length === 1 ? names[0] : (names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1]);
                 const reminderText = `🎉 Reminder: It's ${namesStr}'s birthday tomorrow!`;
-                
-                await sock.sendMessage(OWNER_JID, { text: reminderText });
+
+                await currentSock.sendMessage(OWNER_JID, { text: reminderText });
                 console.log(`Sent reminder for: ${namesStr}`);
             } else {
                 console.log(`No birthdays for tomorrow (${tomorrowStr}).`);
             }
-        }, {
-            scheduled: true,
-            timezone: TZ
-        });
-    }
+        } catch (err) {
+            console.error("Error running birthday reminder cron job:", err);
+        }
+    }, {
+        scheduled: true,
+        timezone: TZ
+    });
 
-    connectToWhatsApp();
+    await connectToWhatsApp();
 }
 
 startBot().catch(err => {
