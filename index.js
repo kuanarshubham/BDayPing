@@ -268,7 +268,11 @@ async function startBot() {
 
             // !list command
             if (text === '!list') {
-                const allBirthdays = await birthdaysCollection.find({}).toArray();
+                const allBirthdays = await birthdaysCollection
+                    .find({})
+                    .collation({ locale: 'en', strength: 2 })
+                    .sort({ name: 1 })
+                    .toArray();
                 if (allBirthdays.length === 0) {
                     await sock.sendMessage(msg.key.remoteJid, { text: `No birthdays saved yet.` });
                 } else {
