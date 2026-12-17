@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import { createRequire } from 'module';
 import express from 'express';
 import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
@@ -33,6 +34,39 @@ const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI;
 const OWNER_JID = process.env.OWNER_JID;
 const TZ = process.env.TZ || 'Asia/Kolkata';
+const QR_SECRET = process.env.QR_SECRET;
+
+const SESSION_SALT = crypto.randomBytes(32).toString('hex');
+
+function safeEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a);
+    const bufB = Buffer.from(b);
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getAuthToken() {
+    return crypto.createHmac('sha256', SESSION_SALT).update(QR_SECRET).digest('hex');
+}
+
+function isQrAuthorized(req) {
+    if (!QR_SECRET) return false;
+    const cookieHeader = req.headers.cookie || '';
+    for (const part of cookieHeader.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx === -1) continue;
+        if (part.slice(0, idx).trim() === 'qr_auth') {
+            return safeEqual(part.slice(idx + 1).trim(), getAuthToken());
+        }
+    }
+    return false;
+}
+
+function renderPasswordForm(errorMsg = '') {
+    const errHtml = errorMsg ? `<p style="color:#c62828;margin:0 0 12px">${errorMsg}</p>` : '';
+    return `<!doctype html><html><body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f5f5f5"><form method="POST" action="/qr" style="background:#fff;padding:24px;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,0.1);display:flex;flex-direction:column;gap:12px;min-width:260px"><h2 style="margin:0">BDayPing QR Login</h2>${errHtml}<input type="password" name="password" placeholder="Enter password" required autofocus style="padding:10px;border:1px solid #ccc;border-radius:6px;font-size:14px"><button type="submit" style="padding:10px;border:none;border-radius:6px;background:#111;color:#fff;font-size:14px;cursor:pointer">Unlock</button></form></body></html>`;
+}
 
 if (!MONGO_URI || !OWNER_JID) {
     console.error("Missing required environment variables: MONGO_URI, OWNER_JID");
@@ -53,11 +87,21 @@ let latestQr = null;
 
 // Initialize Express server
 const app = express();
+app.use(express.urlencoded({ extended: false }));
+
 app.get('/ping', (req, res) => {
     res.status(200).send(`Bot is awake! WhatsApp: ${waStatus}`);
 });
+
 app.get('/qr', (req, res) => {
+    if (!QR_SECRET) {
+        return res.status(404).send('Not found');
+    }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isQrAuthorized(req)) {
+        return res.status(200).send(renderPasswordForm());
+    }
     if (waStatus === 'connected') {
         return res.status(200).send('<!doctype html><html><body style="font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0"><h2>✅ Connected to WhatsApp!</h2></body></html>');
     }
@@ -66,6 +110,22 @@ app.get('/qr', (req, res) => {
     }
     const svg = qrToSvg(latestQr);
     return res.status(200).send(`<!doctype html><html><head><meta http-equiv="refresh" content="10"></head><body style="font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;background:#f5f5f5"><h2>Scan with WhatsApp</h2><p>Linked Devices &rarr; Link a Device</p><div style="padding:16px;background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,0.1)">${svg}</div></body></html>`);
+});
+
+app.post('/qr', (req, res) => {
+    if (!QR_SECRET) {
+        return res.status(404).send('Not found');
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const submitted = req.body?.password || '';
+    if (!safeEqual(submitted, QR_SECRET)) {
+        return res.status(401).send(renderPasswordForm('❌ Incorrect password'));
+    }
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    const secureFlag = isHttps ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `qr_auth=${getAuthToken()}; HttpOnly; SameSite=Strict; Path=/qr; Max-Age=600${secureFlag}`);
+    return res.redirect(303, '/qr');
 });
 app.listen(PORT, () => {
     console.log(`Keep-alive server listening on port ${PORT}`);
