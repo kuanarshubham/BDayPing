@@ -2,7 +2,13 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import { createRequire } from 'module';
 import express from 'express';
-import { makeWASocket, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
+import {
+    makeWASocket,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    makeCacheableSignalKeyStore,
+    normalizeMessageContent
+} from '@whiskeysockets/baileys';
 import { useMongoDBAuthState } from './mongoAuth.js';
 import { MongoClient } from 'mongodb';
 import cron from 'node-cron';
@@ -84,6 +90,7 @@ process.on('unhandledRejection', (reason, promise) => {
 let waStatus = 'connecting';
 let currentSock = null;
 let latestQr = null;
+let resetWhatsAppSession = null;
 
 // Initialize Express server
 const app = express();
@@ -103,7 +110,7 @@ app.get('/qr', (req, res) => {
         return res.status(200).send(renderPasswordForm());
     }
     if (waStatus === 'connected') {
-        return res.status(200).send('<!doctype html><html><body style="font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0"><h2>✅ Connected to WhatsApp!</h2></body></html>');
+        return res.status(200).send('<!doctype html><html><body style="font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;height:100vh;margin:0;background:#f5f5f5"><h2>✅ Connected to WhatsApp!</h2><form method="POST" action="/qr/reset"><button type="submit" style="padding:10px 16px;border:none;border-radius:6px;background:#c62828;color:#fff;font-size:14px;cursor:pointer">Reset &amp; Re-link Session</button></form></body></html>');
     }
     if (!latestQr) {
         return res.status(200).send(`<!doctype html><html><head><meta http-equiv="refresh" content="3"></head><body style="font-family:sans-serif;display:grid;place-items:center;height:100vh;margin:0"><h2>⏳ Waiting for QR code... (${waStatus})</h2></body></html>`);
@@ -127,6 +134,19 @@ app.post('/qr', (req, res) => {
     res.setHeader('Set-Cookie', `qr_auth=${getAuthToken()}; HttpOnly; SameSite=Strict; Path=/qr; Max-Age=600${secureFlag}`);
     return res.redirect(303, '/qr');
 });
+
+app.post('/qr/reset', async (req, res) => {
+    if (!QR_SECRET) {
+        return res.status(404).send('Not found');
+    }
+    if (!isQrAuthorized(req)) {
+        return res.status(401).send(renderPasswordForm('❌ Please unlock first'));
+    }
+    if (resetWhatsAppSession) {
+        await resetWhatsAppSession();
+    }
+    return res.redirect(303, '/qr');
+});
 app.listen(PORT, () => {
     console.log(`Keep-alive server listening on port ${PORT}`);
 });
@@ -145,6 +165,7 @@ async function startBot() {
     await birthdaysCollection.createIndex({ date: 1 });
 
     let reconnectTimer = null;
+    let activeSock = null;
 
     function scheduleReconnect(delayMs) {
         if (reconnectTimer) return;
@@ -157,6 +178,26 @@ async function startBot() {
         }, delayMs);
     }
 
+    resetWhatsAppSession = async () => {
+        console.log('Manual session reset requested via /qr/reset. Clearing auth state...');
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        const oldSock = activeSock;
+        activeSock = null;
+        currentSock = null;
+        latestQr = null;
+        waStatus = 'logged_out';
+        try {
+            oldSock?.end?.(new Error('Manual session reset'));
+        } catch (err) {
+            console.error('Error closing old socket during reset:', err);
+        }
+        await authCollection.deleteMany({});
+        scheduleReconnect(2000);
+    };
+
     async function connectToWhatsApp() {
         waStatus = 'connecting';
         const { state, saveCreds } = await useMongoDBAuthState(authCollection);
@@ -165,13 +206,19 @@ async function startBot() {
 
         const sock = makeWASocket({
             version,
-            auth: state,
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys)
+            },
+            fireInitQueries: false,
             printQRInTerminal: false
         });
+        activeSock = sock;
 
         sock.ev.on('creds.update', saveCreds);
 
         sock.ev.on('connection.update', async (update) => {
+            if (sock !== activeSock) return;
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
@@ -216,72 +263,90 @@ async function startBot() {
         });
 
         sock.ev.on('messages.upsert', async (m) => {
-            if (m.type !== 'notify') return;
-            const msg = m.messages[0];
+            if (sock !== activeSock) return;
+            try {
+                for (const msg of m.messages) {
+                    if (!msg?.key?.fromMe) continue;
 
-            // Only process messages from the owner
-            if (!msg || !msg.key.fromMe || !msg.message) return;
+                    const content = normalizeMessageContent(msg.message);
+                    const text = (
+                        content?.conversation ||
+                        content?.extendedTextMessage?.text ||
+                        ''
+                    ).trim();
 
-            const text = msg.message.conversation || msg.message.extendedTextMessage?.text;
-            if (!text) return;
-
-            // !ping command for testing
-            if (text === '!ping') {
-                await sock.sendMessage(msg.key.remoteJid, { text: `🏓 Pong! Bot is awake.` });
-            }
-
-            // !getid command to find group ID
-            if (text === '!getid') {
-                await sock.sendMessage(msg.key.remoteJid, { text: `This chat's ID is: ${msg.key.remoteJid}` });
-            }
-
-            // !doc command to show all available commands
-            if (text === '!doc') {
-                const docText = `🤖 *BDayPing Bot Commands* 🤖\n\n` +
-                                `*!add [Name] [DD-MM]* - Add a birthday (e.g., !add Aman-Kumar-Rai 19-09)\n` +
-                                `*!list* - View all saved birthdays\n` +
-                                `*!ping* - Check if the bot is running\n` +
-                                `*!getid* - Get the ID of the current chat/group\n` +
-                                `*!doc* - Show this help menu`;
-                await sock.sendMessage(msg.key.remoteJid, { text: docText });
-            }
-
-            // !add command: e.g., !add Aman-Kumar-Rai 19-09
-            if (text.startsWith('!add ')) {
-                const parts = text.split(' ');
-                if (parts.length >= 3) {
-                    const date = parts.pop();
-                    const name = parts.slice(1).join(' '); // Re-join just in case
-
-                    // Basic date validation DD-MM
-                    const dateRegex = /^(0[1-9]|[12][0-9]|3[01])-(0[1-9]|1[0-2])$/;
-                    if (dateRegex.test(date)) {
-                        await birthdaysCollection.insertOne({ name, date });
-                        await sock.sendMessage(msg.key.remoteJid, { text: `✅ Added ${name} on ${date}` });
-                    } else {
-                        await sock.sendMessage(msg.key.remoteJid, { text: `❌ Invalid date format. Use DD-MM (e.g., 19-09).` });
-                    }
-                } else {
-                    await sock.sendMessage(msg.key.remoteJid, { text: `❌ Invalid command format. Use: !add [Name] [DD-MM]` });
-                }
-            }
-
-            // !list command
-            if (text === '!list') {
-                const allBirthdays = await birthdaysCollection
-                    .find({})
-                    .collation({ locale: 'en', strength: 2 })
-                    .sort({ name: 1 })
-                    .toArray();
-                if (allBirthdays.length === 0) {
-                    await sock.sendMessage(msg.key.remoteJid, { text: `No birthdays saved yet.` });
-                } else {
-                    let replyText = `🎂 *Saved Birthdays* 🎂\n\n`;
-                    allBirthdays.forEach(b => {
-                        replyText += `- ${b.name}: ${b.date}\n`;
+                    console.log('[WA msg]', {
+                        type: m.type,
+                        remoteJid: msg.key.remoteJid,
+                        id: msg.key.id,
+                        stubType: msg.messageStubType,
+                        hasMessage: Boolean(msg.message),
+                        textPreview: text ? text.slice(0, 30) : null
                     });
-                    await sock.sendMessage(msg.key.remoteJid, { text: replyText });
+
+                    if (m.type !== 'notify' || !text) continue;
+
+                    // !ping command for testing
+                    if (text === '!ping') {
+                        await sock.sendMessage(msg.key.remoteJid, { text: `🏓 Pong! Bot is awake.` });
+                    }
+
+                    // !getid command to find group ID
+                    if (text === '!getid') {
+                        await sock.sendMessage(msg.key.remoteJid, { text: `This chat's ID is: ${msg.key.remoteJid}` });
+                    }
+
+                    // !doc command to show all available commands
+                    if (text === '!doc') {
+                        const docText = `🤖 *BDayPing Bot Commands* 🤖\n\n` +
+                                        `*!add [Name] [DD-MM]* - Add a birthday (e.g., !add Aman-Kumar-Rai 19-09)\n` +
+                                        `*!list* - View all saved birthdays\n` +
+                                        `*!ping* - Check if the bot is running\n` +
+                                        `*!getid* - Get the ID of the current chat/group\n` +
+                                        `*!doc* - Show this help menu`;
+                        await sock.sendMessage(msg.key.remoteJid, { text: docText });
+                    }
+
+                    // !add command: e.g., !add Aman-Kumar-Rai 19-09
+                    if (text.startsWith('!add ')) {
+                        const parts = text.split(/\s+/);
+                        if (parts.length >= 3) {
+                            const date = parts.pop();
+                            const name = parts.slice(1).join(' ');
+
+                            // Basic date validation DD-MM
+                            const dateRegex = /^(0[1-9]|[12][0-9]|3[01])-(0[1-9]|1[0-2])$/;
+                            if (dateRegex.test(date)) {
+                                await birthdaysCollection.insertOne({ name, date });
+                                await sock.sendMessage(msg.key.remoteJid, { text: `✅ Added ${name} on ${date}` });
+                            } else {
+                                await sock.sendMessage(msg.key.remoteJid, { text: `❌ Invalid date format. Use DD-MM (e.g., 19-09).` });
+                            }
+                        } else {
+                            await sock.sendMessage(msg.key.remoteJid, { text: `❌ Invalid command format. Use: !add [Name] [DD-MM]` });
+                        }
+                    }
+
+                    // !list command
+                    if (text === '!list') {
+                        const allBirthdays = await birthdaysCollection
+                            .find({})
+                            .collation({ locale: 'en', strength: 2 })
+                            .sort({ name: 1 })
+                            .toArray();
+                        if (allBirthdays.length === 0) {
+                            await sock.sendMessage(msg.key.remoteJid, { text: `No birthdays saved yet.` });
+                        } else {
+                            let replyText = `🎂 *Saved Birthdays* 🎂\n\n`;
+                            allBirthdays.forEach(b => {
+                                replyText += `- ${b.name}: ${b.date}\n`;
+                            });
+                            await sock.sendMessage(msg.key.remoteJid, { text: replyText });
+                        }
+                    }
                 }
+            } catch (err) {
+                console.error('Error handling incoming message:', err);
             }
         });
     }

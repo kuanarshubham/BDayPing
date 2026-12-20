@@ -3,12 +3,11 @@ import { initAuthCreds, BufferJSON, proto } from '@whiskeysockets/baileys';
 export const useMongoDBAuthState = async (collection) => {
     const writeData = async (data, id) => {
         try {
-            // Convert to string and back to plain object using BufferJSON to handle buffers
+            // Store serialized JSON string directly to avoid BSON key/type mangling
             const str = JSON.stringify(data, BufferJSON.replacer);
-            const informationToStore = JSON.parse(str);
             await collection.updateOne(
                 { _id: id },
-                { $set: { data: informationToStore } },
+                { $set: { data: str } },
                 { upsert: true }
             );
         } catch (error) {
@@ -20,7 +19,7 @@ export const useMongoDBAuthState = async (collection) => {
         try {
             const doc = await collection.findOne({ _id: id });
             if (doc && doc.data) {
-                const str = JSON.stringify(doc.data);
+                const str = typeof doc.data === 'string' ? doc.data : JSON.stringify(doc.data);
                 return JSON.parse(str, BufferJSON.reviver);
             }
             return null;
