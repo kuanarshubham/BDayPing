@@ -379,7 +379,8 @@ async function startBot() {
                 await currentSock.sendMessage(OWNER_JID, { text: reminderText });
                 console.log(`Sent reminder for: ${namesStr}`);
             } else {
-                console.log(`No birthdays for tomorrow (${tomorrowStr}).`);
+                await currentSock.sendMessage(OWNER_JID, { text: `Today is no one Bday` });
+                console.log(`No birthdays for tomorrow (${tomorrowStr}). Sent daily check-in message.`);
             }
         } catch (err) {
             console.error("Error running birthday reminder cron job:", err);
